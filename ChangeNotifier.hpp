@@ -67,14 +67,19 @@ private:
 
 	void notify(SwapType type, const T& latest)
 	{
-		if (type == SwapType::NONE)
-			return;
 		{
-			// Snapshot first, bits second: a GUI thread that sees the bits
-			// is guaranteed to see a snapshot at least as new.
+			/* Always publish the latest snapshot first, even for NONE: callers of
+			getCurrent() need to see the most recent data. */
+
 			std::lock_guard lock(m_mutex);
 			m_snapshot = std::make_shared<const T>(latest);
 		}
+
+		/* NONE does not signal a GUI refresh. */
+
+		if (type == SwapType::NONE)
+			return;
+
 		m_bits.fetch_or(type == SwapType::HARD ? HARD : SOFT, std::memory_order_release);
 	}
 
