@@ -110,6 +110,18 @@ public:
 		m_writerIdx             = old & INDEX_MASK;
 	}
 
+	/* reset()
+	Overwrites all 3 buffers with v, so none of them keeps old data alive (e.g.
+	shared_ptrs to assets). Call ONLY when neither the Audio thread nor the
+	Writer thread is touching this value: the Audio thread must be stopped and
+	the Writer idle (flush it first). */
+
+	void reset(const T& v)
+	{
+		for (T& value : m_values)
+			value = v;
+	}
+
 	/* getLastPublished()
 	Call ONLY from the Writer thread. Returns the version published by the most
 	recent edit(). Valid until the next edit(). */

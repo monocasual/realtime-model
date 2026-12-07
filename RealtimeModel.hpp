@@ -178,6 +178,18 @@ public:
 		});
 	}
 
+	/* clearAssets()
+	Replaces Assets with a default one in all buffers and snapshots, so nothing
+	keeps the old assets alive anymore. Call it only when the Real-Time Audio
+	thread is stopped, after flush(). Use it for a clean shutdown: the
+	Audio thread keeps its last buffer forever once stopped. */
+
+	void clearAssets()
+	{
+		m_assets.reset(Assets{});
+		assetsChanges.seed(m_assets.getLastPublished());
+	}
+
 	/* read()
 	Call ONLY from the Real-Time Audio thread. Document is read before Assets
 	(see writeDocumentAndAssets() comment). */
