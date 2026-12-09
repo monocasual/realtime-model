@@ -268,16 +268,16 @@ TEST_CASE("RealtimeModel - a SwapType::NONE write applies but never notifies", "
 	model.writeDocument(SwapType::NONE, [](DummyDocument& d)
 	{ d.trackCount = 7; });
 
-	REQUIRE(waitUntil([&]
-	{ return model.read().getDocument().trackCount == 7; }));
+	model.flush();
+
+	REQUIRE(model.read().getDocument().trackCount == 7);
 
 	// The write landed, but since nobody needs to know, take() stays empty.
 	const auto update = model.documentChanges.take();
 	REQUIRE(update == SwapType::NONE);
 
-	// With the current notify(), a NONE write doesn't refresh the snapshot
-	// either: getCurrent() still shows the seeded default, not 7.
-	REQUIRE(model.documentChanges.getCurrent()->trackCount == 0);
+	// The snapshot is updated even though no GUI refresh is requested.
+	REQUIRE(model.documentChanges.getCurrent()->trackCount == 7);
 }
 
 TEST_CASE("RealtimeModel - multiple writes between polls collapse into one Update, HARD wins", "[RealtimeModel][ChangeNotifier]")
