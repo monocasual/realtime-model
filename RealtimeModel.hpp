@@ -222,7 +222,7 @@ public:
 	E. g.
 	    model.writeDocument(...);
 	    model.flush();
-	    model.getLatestDocument(); // <- this is the most up-to-date version. */
+	    model.getSnapshot(); // <- this is the most up-to-date version. */
 
 	void flush()
 	{
@@ -249,23 +249,14 @@ public:
 
 	const Parameters& getParameters() const { return m_parameters; }
 
-	/* getCurrentDocument() / getCurrentAssets()
-	Direct, non-GUI-specific access to the latest published snapshot, for any
-	non-realtime thread that needs a simple read and doesn't care about change
-	tracking. Equivalent to documentChanges.getCurrent() and assetsChanges.getCurrent().
-	See ChangeNotifier.hpp. */
-
-	std::shared_ptr<const Document> getCurrentDocument() const { return documentChanges.getCurrent(); }
-	std::shared_ptr<const Assets>   getCurrentAssets() const { return assetsChanges.getCurrent(); }
-
 	/* getSnapshot()
 	For non-realtime threads only. Document and Assets are acquired separately
 	and may not represent the same publication. */
 
 	Snapshot getSnapshot() const
 	{
-		auto document = getCurrentDocument();
-		auto assets   = getCurrentAssets();
+		auto document = documentChanges.getCurrent();
+		auto assets   = assetsChanges.getCurrent();
 
 		assert(document != nullptr);
 		assert(assets != nullptr);
