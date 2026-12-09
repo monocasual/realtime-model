@@ -3,6 +3,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <memory>
+#include <semaphore>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -60,7 +61,7 @@ bool waitUntil(Predicate&& pred, std::chrono::milliseconds timeout = std::chrono
 /* waitForUpdate()
 Polls take() until it reports a change, like the GUI timer would, and returns
 that change. Returns NONE if nothing arrives in time.
-Use this instead of watching getCurrent(): the snapshot is saved BEFORE the
+Use this instead of watching getSnapshot(): the snapshot is saved BEFORE the
 change flag is set, so seeing the new snapshot doesn't guarantee take() will
 report it yet. */
 template <typename Notifier>
@@ -103,6 +104,134 @@ TEST_CASE("RealtimeModel - initial state is visible without any write", "[Realti
 	const auto lock = model.read();
 	REQUIRE(lock.getDocument().trackCount == 0);
 	REQUIRE(lock.getAssets().files.empty());
+}
+
+TEST_CASE("RealtimeModel - removal preserves matching realtime and owning snapshots", "[RealtimeModel][CrossPartConsistency]")
+{
+	Model model;
+	model.writeDocumentAndAssets(SwapType::HARD, [](DummyDocument& d, DummyAssets& a)
+	{
+		d.referencedAssetId = 42;
+		a.files[42] = std::make_shared<std::string>("old");
+	});
+	model.flush();
+
+	const auto            oldSnapshot = model.getSnapshot();
+	std::binary_semaphore audioReading{0};
+	std::binary_semaphore editFinished{0};
+	int                   oldId = -1;
+	int                   newId = -1;
+	bool                  oldAssetExists = false;
+	bool                  newAssetExists = false;
+
+	std::thread audio([&]
+	{
+		const auto old = model.read();
+		audioReading.release();
+		editFinished.acquire();
+
+		oldId = old.getDocument().referencedAssetId;
+		oldAssetExists = old.getAssets().files.count(oldId) == 1;
+		const auto next = model.read();
+		newId = next.getDocument().referencedAssetId;
+		newAssetExists = next.getAssets().files.count(newId) == 1;
+	});
+
+	audioReading.acquire();
+	model.writeDocumentAndAssets(SwapType::HARD, [](DummyDocument& d, DummyAssets& a)
+	{
+		a.files.erase(42);
+		a.files[43] = std::make_shared<std::string>("new");
+		d.referencedAssetId = 43;
+	});
+	model.flush();
+	editFinished.release();
+	audio.join();
+
+	const auto newSnapshot = model.getSnapshot();
+	CHECK(oldId == 42);
+	CHECK(oldAssetExists);
+	CHECK(newId == 43);
+	CHECK(newAssetExists);
+	CHECK(oldSnapshot.getDocument().referencedAssetId == 42);
+	CHECK(oldSnapshot.getAssets().files.count(42) == 1);
+	CHECK(newSnapshot.getDocument().referencedAssetId == 43);
+	CHECK(newSnapshot.getAssets().files.count(43) == 1);
+	CHECK(newSnapshot.getAssets().files.count(42) == 0);
+}
+
+TEST_CASE("RealtimeModel - concurrent reads keep document and assets matched", "[RealtimeModel][CrossPartConsistency]")
+{
+	Model model;
+	std::atomic<bool> running{true};
+	std::atomic<bool> mismatched{false};
+	std::binary_semaphore audioStarted{0};
+	std::binary_semaphore snapshotStarted{0};
+
+	std::thread audio([&]
+	{
+		audioStarted.release();
+		while (running.load(std::memory_order_relaxed))
+		{
+			const auto lock = model.read();
+			const int id = lock.getDocument().referencedAssetId;
+			if (id != -1 && lock.getAssets().files.count(id) != 1)
+				mismatched.store(true, std::memory_order_relaxed);
+		}
+	});
+
+	std::thread reader([&]
+	{
+		snapshotStarted.release();
+		while (running.load(std::memory_order_relaxed))
+		{
+			const auto snapshot = model.getSnapshot();
+			const int id = snapshot.getDocument().referencedAssetId;
+			if (id != -1 && snapshot.getAssets().files.count(id) != 1)
+				mismatched.store(true, std::memory_order_relaxed);
+		}
+	});
+
+	audioStarted.acquire();
+	snapshotStarted.acquire();
+	for (int id = 0; id < 2000; ++id)
+		model.writeDocumentAndAssets(SwapType::NONE, [id](DummyDocument& d, DummyAssets& a)
+		{
+			d.referencedAssetId = id;
+			a.files.clear();
+			a.files[id] = std::make_shared<std::string>("sound");
+		});
+	model.flush();
+	running.store(false, std::memory_order_relaxed);
+	audio.join();
+	reader.join();
+
+	REQUIRE_FALSE(mismatched.load(std::memory_order_relaxed));
+}
+
+TEST_CASE("RealtimeModel - clearing assets preserves the document and owning snapshots", "[RealtimeModel]")
+{
+	Model model;
+	model.writeDocumentAndAssets(SwapType::HARD, [](DummyDocument& d, DummyAssets& a)
+	{
+		d.trackCount = 1;
+		a.files[42] = std::make_shared<std::string>("sound");
+	});
+	model.flush();
+
+	const auto old = model.getSnapshot();
+	model.clearAssets();
+	const auto current = model.getSnapshot();
+	CHECK(old.getAssets().files.count(42) == 1);
+	CHECK(current.getDocument().trackCount == 1);
+	CHECK(current.getAssets().files.empty());
+	CHECK(model.read().getAssets().files.empty());
+
+	model.writeDocument(SwapType::NONE, [](DummyDocument& d)
+	{ d.trackCount = 2; });
+	model.flush();
+	CHECK(model.getSnapshot().getDocument().trackCount == 2);
+	CHECK(model.getSnapshot().getAssets().files.empty());
 }
 
 TEST_CASE("RealtimeModel - writeDocument() is applied and visible", "[RealtimeModel]")
@@ -210,7 +339,7 @@ TEST_CASE("RealtimeModel - getParameters() and RealtimeReadLock refer to the sam
 	REQUIRE(model.getParameters().getPlayhead() == 456);
 }
 
-TEST_CASE("RealtimeModel - change notifiers start seeded, with nothing pending", "[RealtimeModel][ChangeNotifier]")
+TEST_CASE("RealtimeModel - change notifiers start with nothing pending", "[RealtimeModel][ChangeNotifier]")
 {
 	Model model;
 
@@ -221,15 +350,10 @@ TEST_CASE("RealtimeModel - change notifiers start seeded, with nothing pending",
 	const auto assetsUpdate = model.assetsChanges.take();
 	REQUIRE(assetsUpdate == SwapType::NONE);
 
-	// ...but getCurrent() already has a snapshot, with default contents.
-	const auto currentDoc = model.documentChanges.getCurrent();
-	REQUIRE(currentDoc != nullptr);
-	REQUIRE(currentDoc->trackCount == 0);
-	REQUIRE(currentDoc->referencedAssetId == -1);
-
-	const auto currentAssets = model.assetsChanges.getCurrent();
-	REQUIRE(currentAssets != nullptr);
-	REQUIRE(currentAssets->files.empty());
+	const auto current = model.getSnapshot();
+	REQUIRE(current.getDocument().trackCount == 0);
+	REQUIRE(current.getDocument().referencedAssetId == -1);
+	REQUIRE(current.getAssets().files.empty());
 }
 
 TEST_CASE("RealtimeModel - documentChanges reports HARD after a HARD write, then clears", "[RealtimeModel][ChangeNotifier]")
@@ -241,7 +365,7 @@ TEST_CASE("RealtimeModel - documentChanges reports HARD after a HARD write, then
 
 	const auto update = waitForUpdate(model.documentChanges);
 	REQUIRE(update == SwapType::HARD);
-	REQUIRE(model.documentChanges.getCurrent()->trackCount == 1);
+	REQUIRE(model.getSnapshot().getDocument().trackCount == 1);
 
 	// take() consumes what it reports: a second call with no new write
 	// in between must come back empty.
@@ -258,7 +382,7 @@ TEST_CASE("RealtimeModel - documentChanges reports SOFT after a SOFT write", "[R
 
 	const auto update = waitForUpdate(model.documentChanges);
 	REQUIRE(update == SwapType::SOFT);
-	REQUIRE(model.documentChanges.getCurrent()->trackCount == 1);
+	REQUIRE(model.getSnapshot().getDocument().trackCount == 1);
 }
 
 TEST_CASE("RealtimeModel - a SwapType::NONE write applies but never notifies", "[RealtimeModel][ChangeNotifier]")
@@ -277,7 +401,7 @@ TEST_CASE("RealtimeModel - a SwapType::NONE write applies but never notifies", "
 	REQUIRE(update == SwapType::NONE);
 
 	// The snapshot is updated even though no GUI refresh is requested.
-	REQUIRE(model.documentChanges.getCurrent()->trackCount == 7);
+	REQUIRE(model.getSnapshot().getDocument().trackCount == 7);
 }
 
 TEST_CASE("RealtimeModel - multiple writes between polls collapse into one Update, HARD wins", "[RealtimeModel][ChangeNotifier]")
@@ -294,28 +418,28 @@ TEST_CASE("RealtimeModel - multiple writes between polls collapse into one Updat
 
 	const auto update = model.documentChanges.take();
 	REQUIRE(update == SwapType::HARD); // more severe of SOFT + HARD
-	REQUIRE(model.documentChanges.getCurrent()->trackCount == 2); // the newest snapshot, not the SOFT one
+	REQUIRE(model.getSnapshot().getDocument().trackCount == 2); // the newest snapshot, not the SOFT one
 }
 
-TEST_CASE("RealtimeModel - documentChanges.getCurrent() always reflects the latest state", "[RealtimeModel][ChangeNotifier]")
+TEST_CASE("RealtimeModel - getSnapshot() always reflects the latest state", "[RealtimeModel][ChangeNotifier]")
 {
 	Model model;
 
 	model.writeDocument(SwapType::SOFT, [](DummyDocument& d)
 	{ d.trackCount = 5; });
 	REQUIRE(waitUntil([&]
-	{ return model.documentChanges.getCurrent()->trackCount == 5; }));
+	{ return model.getSnapshot().getDocument().trackCount == 5; }));
 
-	// getCurrent() doesn't consume anything, so polling it repeatedly
+	// getSnapshot() doesn't consume anything, so polling it repeatedly
 	// without calling take() must keep tracking new writes.
 	model.writeDocument(SwapType::SOFT, [](DummyDocument& d)
 	{ d.trackCount = 6; });
 	REQUIRE(waitUntil([&]
-	{ return model.documentChanges.getCurrent()->trackCount == 6; }));
+	{ return model.getSnapshot().getDocument().trackCount == 6; }));
 
 	const auto update = model.documentChanges.take();
 	REQUIRE(update == SwapType::SOFT);
-	REQUIRE(model.documentChanges.getCurrent()->trackCount == 6);
+	REQUIRE(model.getSnapshot().getDocument().trackCount == 6);
 }
 
 TEST_CASE("RealtimeModel - load() is reported to documentChanges as HARD", "[RealtimeModel][ChangeNotifier]")
@@ -329,7 +453,7 @@ TEST_CASE("RealtimeModel - load() is reported to documentChanges as HARD", "[Rea
 
 	const auto update = waitForUpdate(model.documentChanges);
 	REQUIRE(update == SwapType::HARD);
-	REQUIRE(model.documentChanges.getCurrent()->trackCount == 9);
+	REQUIRE(model.getSnapshot().getDocument().trackCount == 9);
 }
 
 TEST_CASE("RealtimeModel - assetsChanges reports a writeAssets() change, documentChanges stays quiet", "[RealtimeModel][ChangeNotifier]")
@@ -341,7 +465,7 @@ TEST_CASE("RealtimeModel - assetsChanges reports a writeAssets() change, documen
 
 	const auto update = waitForUpdate(model.assetsChanges);
 	REQUIRE(update == SwapType::SOFT);
-	REQUIRE(model.assetsChanges.getCurrent()->files.count(5) == 1);
+	REQUIRE(model.getSnapshot().getAssets().files.count(5) == 1);
 
 	// writeAssets() never touches the Document, so nothing to report there.
 	REQUIRE(model.documentChanges.take() == SwapType::NONE);
@@ -359,24 +483,24 @@ TEST_CASE("RealtimeModel - writeDocumentAndAssets() notifies both documentChange
 
 	const auto docUpdate = waitForUpdate(model.documentChanges);
 	REQUIRE(docUpdate == SwapType::HARD);
-	REQUIRE(model.documentChanges.getCurrent()->referencedAssetId == 42);
+	REQUIRE(model.getSnapshot().getDocument().referencedAssetId == 42);
 
 	const auto assetsUpdate = waitForUpdate(model.assetsChanges);
 	REQUIRE(assetsUpdate == SwapType::HARD);
-	REQUIRE(model.assetsChanges.getCurrent()->files.count(42) == 1);
+	REQUIRE(model.getSnapshot().getAssets().files.count(42) == 1);
 }
 
-TEST_CASE("RealtimeModel - getCurrentDocument() and getCurrentAssets() work from the start and follow writes", "[RealtimeModel]")
+TEST_CASE("RealtimeModel - getSnapshot() works from the start and follows writes", "[RealtimeModel]")
 {
 	Model model;
 
-	REQUIRE(model.getCurrentDocument() != nullptr);
-	REQUIRE(model.getCurrentAssets() != nullptr);
-	REQUIRE(model.getCurrentDocument()->trackCount == 0);
+	const auto initial = model.getSnapshot();
+	REQUIRE(initial.getDocument().trackCount == 0);
+	REQUIRE(initial.getAssets().files.empty());
 
 	model.writeDocument(SwapType::SOFT, [](DummyDocument& d)
 	{ d.trackCount = 4; });
 
 	REQUIRE(waitUntil([&]
-	{ return model.getCurrentDocument()->trackCount == 4; }));
+	{ return model.getSnapshot().getDocument().trackCount == 4; }));
 }

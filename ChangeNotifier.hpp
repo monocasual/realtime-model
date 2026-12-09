@@ -2,8 +2,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <memory>
-#include <mutex>
 
 namespace mcl
 {
@@ -25,9 +23,7 @@ enum class SwapType
 /* ChangeNotifier
 Tells the GUI that something changed. The Writer thread calls notify() after
 publishing a change; the GUI thread later calls take() (typically from an existing
-polling timer) to pull the latest snapshot. The current() method is the separate
-case of "give me the state right now", regardless of whether anything changed
-since the last take(). */
+polling timer). Obtain the current state from RealtimeModel::getSnapshot(). */
 
 template <typename T>
 class ChangeNotifier
@@ -46,58 +42,24 @@ public:
 		if (bits == 0)
 			return SwapType::NONE; // nothing changed: no lock taken
 
-		std::lock_guard lock(m_mutex);
 		return (bits & HARD) ? SwapType::HARD : SwapType::SOFT;
-	}
-
-	/* getCurrent
-	Call from any non-realtime thread. Returns the latest published snapshot
-	regardless of whether it's already been seen via take(). Returns nullptr if
-	notify() has never been called. */
-
-	std::shared_ptr<const T> getCurrent() const
-	{
-		std::lock_guard lock(m_mutex);
-		return m_snapshot;
 	}
 
 private:
 	/* notify()
 	Call ONLY from the Writer thread. */
 
-	void notify(SwapType type, const T& latest)
+	void notify(SwapType type)
 	{
-		{
-			/* Always publish the latest snapshot first, even for NONE: callers of
-			getCurrent() need to see the most recent data. */
-
-			std::lock_guard lock(m_mutex);
-			m_snapshot = std::make_shared<const T>(latest);
-		}
-
-		/* NONE does not signal a GUI refresh. */
-
 		if (type == SwapType::NONE)
 			return;
 
 		m_bits.fetch_or(type == SwapType::HARD ? HARD : SOFT, std::memory_order_release);
 	}
 
-	/* seed()
-	Sets the initial snapshot without flagging a change. Call only before the
-	Writer thread starts. */
-
-	void seed(const T& initial)
-	{
-		std::lock_guard lock(m_mutex);
-		m_snapshot = std::make_shared<const T>(initial);
-	}
-
 	static constexpr std::uint8_t SOFT = 1;
 	static constexpr std::uint8_t HARD = 2;
 
 	std::atomic<std::uint8_t> m_bits{0};
-	mutable std::mutex        m_mutex;
-	std::shared_ptr<const T>  m_snapshot;
 };
 } // namespace mcl

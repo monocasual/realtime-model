@@ -3,10 +3,10 @@
 #include "ChangeNotifier.hpp"
 #include "RealtimeValue.hpp"
 #include "Writer.hpp"
-#include <cassert>
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <utility>
 
 /* RealtimeModel
@@ -24,19 +24,13 @@ Two threads use this differently:
     changes are queued and applied, one at a time, on a single dedicated
     writer thread. Never directly and never on the calling thread.
 
-Document and Assets are kept as two separate pieces because most edits
-only touch one of them, and Document only ever refers to Assets by ID,
-never the actual audio data. That split is why there are three write
-methods instead of one: use whichever matches what you're actually
-changing, so you're not paying to update Assets just to rename a track.
+Document and Assets are published together in one set of three slots. Each
+read sees a matching pair, even while the writer adds or removes assets.
+The three write methods indicate which parts an edit changes.
 
-The GUI never gets something it could edit by accident: assets come back as
-read-only pointers, so the only way to change one is through writeAssets(). To
-find out something changed, the GUI checks documentChanges and assetsChanges
-(usually from its existing timer) by calling take(), which says what kind of
-change happened and hands over the latest snapshot. current() is for when you
-just need today's state right now, changed or not, like opening a Sample Editor
-window. See ChangeNotifier.hpp for why it works this way (pull, not push).
+The GUI checks documentChanges and assetsChanges (usually from its existing
+timer) by calling take(), then obtains the latest matching pair through
+getSnapshot(). Parameters remain live rather than part of that snapshot.
 
 Expectations:
   - read() is for the Real-Time Audio thread only, once per callback.
@@ -45,7 +39,7 @@ Expectations:
   - writeDocument()/writeAssets()/writeDocumentAndAssets() are for every
     other thread. Never call these from the Real-Time Audio thread.
     They queue work, they don't apply it immediately;
-  - When adding a new asset that Document will reference, always use
+  - Changes that add or remove a referenced asset and update Document must use
     writeDocumentAndAssets() (or load(), for loading a whole project);
   - The Assets class must make use of the RealtimeAssetMap to hold its data,
     see the RealtimeAssetMap.hpp header for more information.  */
@@ -55,6 +49,12 @@ namespace mcl
 template <typename Document, typename Assets, typename Parameters>
 class RealtimeModel
 {
+	struct State
+	{
+		Document document;
+		Assets   assets;
+	};
+
 public:
 	/* RealtimeReadLock
 	A short-lived, per-callback bundle of the current Document, Assets, and
@@ -89,34 +89,29 @@ public:
 	class Snapshot
 	{
 	public:
-		const Document&   getDocument() const { return *m_document; }
-		const Assets&     getAssets() const { return *m_assets; }
+		const Document&   getDocument() const { return m_state->document; }
+		const Assets&     getAssets() const { return m_state->assets; }
 		const Parameters& getParameters() const { return m_parameters; }
 
 	private:
 		friend class RealtimeModel;
 
-		Snapshot(std::shared_ptr<const Document> document,
-		    std::shared_ptr<const Assets> assets, const Parameters& parameters)
-		: m_document(std::move(document))
-		, m_assets(std::move(assets))
+		Snapshot(std::shared_ptr<const State> state, const Parameters& parameters)
+		: m_state(std::move(state))
 		, m_parameters(parameters)
 		{
 		}
 
-		std::shared_ptr<const Document> m_document;
-		std::shared_ptr<const Assets>   m_assets;
-		const Parameters&               m_parameters;
+		std::shared_ptr<const State> m_state;
+		const Parameters&            m_parameters;
 	};
 
 	/* RealtimeModel */
 
 	RealtimeModel()
-	: m_document(Document{})
-	, m_assets(Assets{})
+	: m_state(State{})
+	, m_snapshot(std::make_shared<const State>(m_state.getLastPublished()))
 	{
-		documentChanges.seed(m_document.getLastPublished());
-		assetsChanges.seed(m_assets.getLastPublished());
 		m_writer.start();
 	}
 
@@ -135,9 +130,10 @@ public:
 	{
 		m_writer.push([this, type, f = std::move(f)]()
 		{
-			m_document.write([&](Document& d)
-			{ f(d); });
-			documentChanges.notify(type, m_document.getLastPublished());
+			m_state.write([&](State& state)
+			{ f(state.document); });
+			publishSnapshot();
+			documentChanges.notify(type);
 		});
 	}
 
@@ -150,55 +146,50 @@ public:
 	{
 		m_writer.push([this, type, f = std::move(f)]()
 		{
-			m_assets.write([&](Assets& a)
-			{ f(a); });
-			assetsChanges.notify(type, m_assets.getLastPublished());
+			m_state.write([&](State& state)
+			{ f(state.assets); });
+			publishSnapshot();
+			assetsChanges.notify(type);
 		});
 	}
 
 	/* writeDocumentAndAssets()
-	Call from any thread non-realtime thread (GUI, MIDI, workers), for the rare case
-	of adding an asset AND changing the Document in one transaction. The method
-	guarantees Assets publishes before Document, so a Document update that references
-	a new asset can never become visible before that asset does. read() mirrors this
-	by reading Document before Assets. Both documentChanges and assetsChanges are
-	notified, since both actually changed. */
+	Call from any non-realtime thread for changes to Document and Assets in one
+	transaction. Both parts are published together and both change notifiers are
+	notified. */
 
 	void writeDocumentAndAssets(SwapType type, std::function<void(Document&, Assets&)> f)
 	{
 		m_writer.push([this, type, f = std::move(f)]()
 		{
-			m_document.write([&](Document& d)
-			{
-				m_assets.write([&](Assets& a)
-				{ f(d, a); });
-			});
-			documentChanges.notify(type, m_document.getLastPublished());
-			assetsChanges.notify(type, m_assets.getLastPublished());
+			m_state.write([&](State& state)
+			{ f(state.document, state.assets); });
+			publishSnapshot();
+			documentChanges.notify(type);
+			assetsChanges.notify(type);
 		});
 	}
 
 	/* clearAssets()
-	Replaces Assets with a default one in all buffers and snapshots, so nothing
-	keeps the old assets alive anymore. Call it only when the Real-Time Audio
-	thread is stopped, after flush(). Use it for a clean shutdown: the
-	Audio thread keeps its last buffer forever once stopped. */
+	Replaces Assets with a default one in all internal buffers and the current
+	snapshot. Previously acquired snapshots may still retain old assets. Call
+	only when the Real-Time Audio thread is stopped and the writer is idle. */
 
 	void clearAssets()
 	{
-		m_assets.reset(Assets{});
-		assetsChanges.seed(m_assets.getLastPublished());
+		State state = m_state.getLastPublished();
+		state.assets = Assets{};
+		m_state.reset(state);
+		publishSnapshot();
 	}
 
 	/* read()
-	Call ONLY from the Real-Time Audio thread. Document is read before Assets
-	(see writeDocumentAndAssets() comment). */
+	Call ONLY from the Real-Time Audio thread. */
 
 	RealtimeReadLock read()
 	{
-		const Document& d = m_document.read();
-		const Assets&   a = m_assets.read();
-		return RealtimeReadLock(d, a, m_parameters);
+		const State& state = m_state.read();
+		return RealtimeReadLock(state.document, state.assets, m_parameters);
 	}
 
 	/* load()
@@ -250,18 +241,13 @@ public:
 	const Parameters& getParameters() const { return m_parameters; }
 
 	/* getSnapshot()
-	For non-realtime threads only. Document and Assets are acquired separately
-	and may not represent the same publication. */
+	For non-realtime threads only. Document and Assets come from the same
+	publication; Parameters remain live. */
 
 	Snapshot getSnapshot() const
 	{
-		auto document = documentChanges.getCurrent();
-		auto assets   = assetsChanges.getCurrent();
-
-		assert(document != nullptr);
-		assert(assets != nullptr);
-
-		return Snapshot(std::move(document), std::move(assets), m_parameters);
+		std::lock_guard lock(m_snapshotMutex);
+		return Snapshot(m_snapshot, m_parameters);
 	}
 
 	/* ChangeNotifier
@@ -271,9 +257,17 @@ public:
 	ChangeNotifier<Assets>   assetsChanges;
 
 private:
-	RealtimeValue<Document> m_document;
-	RealtimeValue<Assets>   m_assets;
-	Parameters              m_parameters;
-	Writer                  m_writer;
+	void publishSnapshot()
+	{
+		auto snapshot = std::make_shared<const State>(m_state.getLastPublished());
+		std::lock_guard lock(m_snapshotMutex);
+		m_snapshot = std::move(snapshot);
+	}
+
+	RealtimeValue<State>         m_state;
+	mutable std::mutex           m_snapshotMutex;
+	std::shared_ptr<const State> m_snapshot;
+	Parameters                   m_parameters;
+	Writer                       m_writer;
 };
 } // namespace mcl
