@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cassert>
 #include <memory>
 #include <unordered_map>
 
@@ -26,9 +27,24 @@ public:
 	const_iterator begin() const { return m_map.cbegin(); }
 	const_iterator end() const { return m_map.cend(); }
 
+	/* set
+	Adds a new asset. The key must not exist yet: use replace() to swap an
+	existing asset. */
+
 	void set(Key key, Ptr asset)
 	{
+		assert(m_map.find(key) == m_map.end());
 		m_map[std::move(key)] = std::move(asset);
+	}
+
+	/* replace
+	Swaps an existing asset with a new one (e.g. copy-on-write updates). The key
+	must exist already. */
+
+	void replace(const Key& key, Ptr asset)
+	{
+		assert(m_map.find(key) != m_map.end());
+		m_map[key] = std::move(asset);
 	}
 
 	void remove(const Key& key)
